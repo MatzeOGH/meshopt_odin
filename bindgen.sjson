@@ -1,0 +1,48 @@
+// Config for odin-c-bindgen (https://github.com/karl-zylinski/odin-c-bindgen).
+inputs = [
+	"meshoptimizer/src"
+]
+
+output_folder = "meshopt"
+package_name  = "meshopt"
+
+remove_type_prefix     = "meshopt_"
+remove_function_prefix = "meshopt_"
+remove_macro_prefix    = "meshopt_"
+
+// Per-platform foreign import block, so one set of bindings works everywhere.
+imports_file = "imports.odin"
+
+// Name the anonymous flag enums (keyed by their first member) so rename and
+// bit_setify have a type to act on.
+deanon_enums = {
+	"meshopt_SimplifyLockBorder"  = "meshopt_SimplifyOptions"
+	"meshopt_SimplifyVertex_Lock" = "meshopt_SimplifyVertex"
+	"meshopt_TangentCompatible"   = "meshopt_TangentOptions"
+}
+
+rename = {
+	"meshopt_EncodeExpMode"         = "Encode_Exp_Mode"
+	"meshopt_VertexCacheStatistics" = "Vertex_Cache_Statistics"
+	"meshopt_VertexFetchStatistics" = "Vertex_Fetch_Statistics"
+	"meshopt_OverdrawStatistics"    = "Overdraw_Statistics"
+	"meshopt_CoverageStatistics"    = "Coverage_Statistics"
+	"meshopt_SimplifyOptions"       = "Simplify_Options"
+	"meshopt_SimplifyVertex"        = "Simplify_Vertex"
+	"meshopt_TangentOptions"        = "Tangent_Options"
+}
+
+// Simplify_Vertex is intentionally not here: its flags live in `unsigned char`
+// arrays, but a bit_set would be 4 bytes (wrong stride), so keep it a plain enum.
+bit_setify = {
+	"meshopt_SimplifyOptions" = "Simplify_Options_Flags"
+	"meshopt_TangentOptions"  = "Tangent_Options_Flags"
+}
+
+// Make the procedures take the bit_set (Simplify_Options), not the backing enum.
+procedure_type_overrides = {
+	"meshopt_simplify.options"               = "Simplify_Options"
+	"meshopt_simplifyWithAttributes.options" = "Simplify_Options"
+	"meshopt_simplifyWithUpdate.options"     = "Simplify_Options"
+	"meshopt_generateTangents.options"       = "Tangent_Options"
+}

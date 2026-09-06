@@ -1,0 +1,369 @@
+name: Generate bindings
+
+# Build the native libraries, regenerate the bindings, verify the smoke test on
+# every target, then publish: a full release, a PR (pull_request: true), or a
+# 'nightly' prerelease for master builds (prerelease: true).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "meshoptimizer ref to bind: tag (v1.2), branch, or SHA. Empty = latest release."
+        required: false
+        default: ""
+      pull_request:
+        description: "Open a pull request instead of committing and releasing."
+        type: boolean
+        required: false
+        default: false
+      prerelease:
+        description: "Publish a 'nightly' prerelease instead of committing/releasing (for master builds)."
+        type: boolean
+        required: false
+        default: false
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: false
+        default: ""
+      pull_request:
+        type: boolean
+        required: false
+        default: false
+      prerelease:
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+# Pinned for reproducibility. Bump deliberately and review the diff.
+env:
+  ODIN_RELEASE: dev-2026-09
+  BINDGEN_REF: 12f4e7adb7ff4be1546ff4c3c3a7a42b637a7315
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        run: |
+          V="${{ inputs.version }}"
+          if [ -z "$V" ]; then
+            V=$(curl -fsSL https://api.github.com/repos/zeux/meshoptimizer/releases/latest | jq -r .tag_name)
+          fi
+          if [ -z "$V" ] || [ "$V" = "null" ]; then
+            echo "Could not resolve a meshoptimizer version" >&2
+            exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Resolved meshoptimizer version: $V"
+
+  build:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            script: pwsh -File scripts/build_windows.ps1
+            artifact: meshopt_windows.lib
+          - os: ubuntu-latest
+            script: bash scripts/build_linux.sh
+            artifact: meshopt_linux.a
+          - os: macos-latest
+            script: bash scripts/build_macos.sh
+            artifact: meshopt_macos.a
+          # wasm needs the Odin toolchain for vendor:libc-shim.
+          - os: ubuntu-latest
+            script: bash scripts/build_wasm.sh
+            artifact: meshopt_wasm.o
+            needs_odin: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout meshoptimizer ${{ needs.resolve.outputs.version }}
+        uses: actions/checkout@v4
+        with:
+          repository: zeux/meshoptimizer
+          ref: ${{ needs.resolve.outputs.version }}
+          path: meshoptimizer
+      - name: Setup MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Setup Odin (for vendor:libc-shim)
+        if: matrix.needs_odin
+        uses: laytan/setup-odin@v2
+        with:
+          release: ${{ env.ODIN_RELEASE }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install lld (provides wasm-ld)
+        if: matrix.needs_odin
+        run: sudo apt-get update && sudo apt-get install -y lld
+      - name: Build
+        run: ${{ matrix.script }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: build/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  bindings:
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install libclang (required by odin-c-bindgen)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev
+          # bindgen links -lclang, but ld does not search the llvm dir that holds
+          # the unversioned libclang.so; find it and export it for the link step.
+          CLANG_SO=$(ls /usr/lib/llvm-*/lib/libclang.so /usr/lib/*/libclang.so 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$CLANG_SO" ]; then
+            echo "libclang.so not found after installing libclang-dev" >&2
+            ls -la /usr/lib/llvm-*/lib/libclang* /usr/lib/*/libclang* 2>/dev/null || true
+            exit 1
+          fi
+          CLANG_LIB_DIR=$(dirname "$CLANG_SO")
+          echo "Found libclang at $CLANG_SO"
+          echo "CLANG_LIB_DIR=$CLANG_LIB_DIR" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=$CLANG_LIB_DIR${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      - name: Setup Odin
+        uses: laytan/setup-odin@v2
+        with:
+          release: ${{ env.ODIN_RELEASE }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Checkout meshoptimizer ${{ needs.resolve.outputs.version }}
+        uses: actions/checkout@v4
+        with:
+          repository: zeux/meshoptimizer
+          ref: ${{ needs.resolve.outputs.version }}
+          path: meshoptimizer
+
+      - name: Checkout odin-c-bindgen
+        uses: actions/checkout@v4
+        with:
+          repository: karl-zylinski/odin-c-bindgen
+          ref: ${{ env.BINDGEN_REF }}
+          path: bindgen-tool
+
+      - name: Build bindgen
+        run: odin build bindgen-tool/src -out:bindgen.bin -o:speed -extra-linker-flags:"-L$CLANG_LIB_DIR"
+
+      - name: Download built libraries
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Validate and expand the bindgen config
+        run: python3 scripts/prepare_bindgen.py bindgen-tool/src meshoptimizer/src/meshoptimizer.h
+
+      - name: Generate bindings
+        run: |
+          set -euxo pipefail
+          # Only meshoptimizer.odin is generated; keep hand-written wasm.odin.
+          rm -f meshopt/meshoptimizer.odin
+          ./bindgen.bin bindgen.generated.sjson
+          cp artifacts/meshopt_windows.lib/meshopt_windows.lib meshopt/
+          cp artifacts/meshopt_linux.a/meshopt_linux.a         meshopt/
+          cp artifacts/meshopt_macos.a/meshopt_macos.a         meshopt/
+          cp artifacts/meshopt_wasm.o/meshopt_wasm.o           meshopt/
+          ls -la meshopt/
+
+      # Hand the generated package (bindings + all four libraries) to verify and
+      # publish, so the exact artifacts that ship are the ones tested.
+      - name: Upload generated package
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-meshopt
+          path: meshopt/
+          if-no-files-found: error
+
+  # Compile and run the smoke test against the generated package on every target:
+  # Windows, macOS and Linux natively, plus js_wasm32 (link) and wasi_wasm32 (run
+  # under Node). Nothing is published unless every leg passes.
+  verify:
+    needs: [resolve, bindings]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+          - os: macos-latest
+          - os: ubuntu-latest
+            wasm: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC (Windows linker)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Setup Odin
+        uses: laytan/setup-odin@v2
+        with:
+          release: ${{ env.ODIN_RELEASE }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download generated package
+        uses: actions/download-artifact@v4
+        with:
+          name: generated-meshopt
+          path: meshopt
+
+      - name: Verify native (compile, link and run)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # Odin requires an output extension on Windows (.exe); .bin elsewhere.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            odin build test -out:meshopt_test.exe
+            ./meshopt_test.exe
+          else
+            odin build test -out:meshopt_test.bin
+            ./meshopt_test.bin
+          fi
+
+      - name: Setup Node
+        if: matrix.wasm
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify wasm (js links, wasi runs under Node)
+        if: matrix.wasm
+        shell: bash
+        run: |
+          set -euxo pipefail
+          odin build test -target:js_wasm32   -out:/tmp/meshopt_test_js.wasm
+          odin build test -target:wasi_wasm32 -out:/tmp/meshopt_test_wasi.wasm
+          node scripts/run_wasi.mjs /tmp/meshopt_test_wasi.wasm
+
+  publish:
+    needs: [resolve, verify]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download generated package
+        uses: actions/download-artifact@v4
+        with:
+          name: generated-meshopt
+          path: meshopt
+
+      - name: Record bound version
+        if: ${{ !inputs.pull_request && !inputs.prerelease }}
+        run: echo "${{ needs.resolve.outputs.version }}" > .meshopt-version
+
+      - name: Commit updated bindings
+        if: ${{ !inputs.pull_request && !inputs.prerelease }}
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add meshopt/ .meshopt-version
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "Update bindings for meshoptimizer ${{ needs.resolve.outputs.version }}"
+            git push
+          fi
+
+      - name: Open a pull request with the updated bindings
+        if: ${{ inputs.pull_request }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          V="${{ needs.resolve.outputs.version }}"
+          BRANCH="bindings/$V"
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add meshopt/ .meshopt-version
+          if git diff --cached --quiet; then
+            echo "No changes to propose."
+            exit 0
+          fi
+          git commit -m "Update bindings for meshoptimizer $V"
+          git push --force -u origin "$BRANCH"
+          if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            echo "A pull request for $BRANCH is already open; it now carries the new commit."
+            exit 0
+          fi
+          gh pr create --head "$BRANCH" --title "Update bindings for meshoptimizer $V" --body \
+            "Regenerated by the \`Generate bindings\` workflow for [meshoptimizer $V](https://github.com/zeux/meshoptimizer/releases/tag/$V).
+
+          The smoke test passed on Windows, macOS and Linux natively and as
+          \`wasi_wasm32\` under Node. Review the binding diff, then merge and run
+          \`Generate bindings\` on the default branch to publish the release."
+
+      # One archive rooted at the `meshopt` package dir: bindings plus all four
+      # platform binaries, droppable straight into a project or Odin's vendor/.
+      # Prerelease archives use a stable "master" name so the nightly release
+      # keeps overwriting the same assets instead of accumulating per-SHA files.
+      - name: Package release archives
+        if: ${{ !inputs.pull_request }}
+        run: |
+          set -euxo pipefail
+          if [ "${{ inputs.prerelease }}" = "true" ]; then BASE="meshopt-odin-master"; else BASE="meshopt-odin-${{ needs.resolve.outputs.version }}"; fi
+          echo "BASE=$BASE" >> "$GITHUB_ENV"
+          rm -rf dist && mkdir -p dist
+          cp -r meshopt dist/meshopt
+          cp LICENSE dist/meshopt/LICENSE
+          (cd dist && zip -qr "../$BASE.zip" meshopt)
+          (cd dist && tar czf "../$BASE.tar.gz" meshopt)
+          ls -la dist/meshopt "$BASE.zip" "$BASE.tar.gz"
+
+      - name: Publish release
+        if: ${{ !inputs.pull_request && !inputs.prerelease }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve.outputs.version }}
+          target_commitish: ${{ github.ref_name }}
+          name: meshoptimizer ${{ needs.resolve.outputs.version }}
+          body: |
+            Odin bindings for [meshoptimizer ${{ needs.resolve.outputs.version }}](https://github.com/zeux/meshoptimizer/releases/tag/${{ needs.resolve.outputs.version }}).
+
+            Download either archive and drop the `meshopt` directory into your project
+            (or into Odin's `vendor/`), then `import meshopt "path/to/meshopt"`. It
+            contains the bindings plus prebuilt libraries for Windows, Linux, macOS
+            and wasm32.
+          files: |
+            ${{ env.BASE }}.zip
+            ${{ env.BASE }}.tar.gz
+
+      # Master/bleeding-edge channel: a single 'nightly' prerelease updated in
+      # place. The upstream-sha line is how "Check upstream master" detects
+      # whether master moved since the last build.
+      - name: Publish master prerelease
+        if: ${{ inputs.prerelease }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly
+          target_commitish: ${{ github.ref_name }}
+          name: meshoptimizer master
+          prerelease: true
+          body: |
+            Odin bindings built against meshoptimizer master (bleeding edge).
+            Prefer a tagged release for stability.
+
+            upstream-sha: ${{ needs.resolve.outputs.version }}
+            upstream-tree: https://github.com/zeux/meshoptimizer/tree/${{ needs.resolve.outputs.version }}
+
+            Download either archive and drop the `meshopt` directory into your project
+            (or into Odin's `vendor/`), then `import meshopt "path/to/meshopt"`. It
+            contains the bindings plus prebuilt libraries for Windows, Linux, macOS
+            and wasm32.
+          files: |
+            ${{ env.BASE }}.zip
+            ${{ env.BASE }}.tar.gz

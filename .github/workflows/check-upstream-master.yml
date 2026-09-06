@@ -1,0 +1,56 @@
+name: Check upstream master
+
+# Daily: rebuild against meshoptimizer's master branch when its HEAD moves, and
+# publish the result as the 'nightly' prerelease. The last built commit is read
+# back from that prerelease, so a run is skipped when master has not changed.
+on:
+  schedule:
+    - cron: "0 5 * * *" # daily 05:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.compare.outputs.changed }}
+      sha: ${{ steps.compare.outputs.sha }}
+    steps:
+      - id: compare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          SHA=$(git ls-remote https://github.com/zeux/meshoptimizer.git refs/heads/master | cut -f1)
+          if [ -z "$SHA" ]; then
+            echo "Could not resolve meshoptimizer master HEAD" >&2
+            exit 1
+          fi
+          # Last built commit, recorded in the nightly prerelease body. Missing
+          # release (first run) or missing line => treat as changed.
+          LAST=$(gh release view nightly --repo "$GITHUB_REPOSITORY" --json body --jq '.body' 2>/dev/null \
+                 | sed -n 's/^upstream-sha: *//p' | head -1 || true)
+          echo "master=$SHA last=${LAST:-none}"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          if [ "$SHA" != "$LAST" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  regenerate:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    uses: ./.github/workflows/generate.yml
+    with:
+      version: ${{ needs.check.outputs.sha }}
+      prerelease: true
+    # generate.yml declares pull-requests: write (for its PR mode); a caller must
+    # grant at least what the reusable workflow requests, even though the
+    # prerelease path never opens a PR.
+    permissions:
+      contents: write
+      pull-requests: write
+    secrets: inherit
