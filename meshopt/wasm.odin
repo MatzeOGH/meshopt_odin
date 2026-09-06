@@ -1,4 +1,4 @@
-#+build wasm32
+#+build wasm32, wasm64p32
 package meshopt
 
 // meshopt_wasm.a is compiled with Odin's vendor:libc-shim as its sysroot (see

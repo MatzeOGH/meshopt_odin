@@ -1,5 +1,6 @@
 // Inlined at the top of meshopt/meshoptimizer.odin by odin-c-bindgen.
-when ODIN_ARCH == .wasm32 {
+// wasm32 and wasm64p32 share the one wasm32 object, like vendor:cgltf.
+when ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32 {
 	foreign import lib "meshopt_wasm.o"
 } else when ODIN_OS == .Windows {
 	foreign import lib "meshopt_windows.lib"
