@@ -1,11 +1,11 @@
 name: Check upstream releases
 
-# Weekly: regenerate (as a PR) if the latest upstream release tag differs from
-# .meshopt-version. The master branch is tracked separately by
+# Daily: regenerate, commit and release if the latest upstream release tag
+# differs from .meshopt-version. The master branch is tracked separately by
 # check-upstream-master.yml, which publishes the 'nightly' prerelease.
 on:
   schedule:
-    - cron: "0 6 * * 1" # Mondays 06:00 UTC
+    - cron: "0 5 * * *" # daily 05:00 UTC
   workflow_dispatch:
 
 permissions:
@@ -37,9 +37,9 @@ jobs:
     uses: ./.github/workflows/generate.yml
     with:
       version: ${{ needs.check.outputs.version }}
-      # Propose via pull request rather than releasing unreviewed.
-      pull_request: true
+      # Smoke tests gate publish; on success it commits, tags and releases.
+      pull_request: false
     permissions:
       contents: write
-      pull-requests: write
+         pull-requests: write # generate.yml requests this; the caller must grant it
     secrets: inherit
