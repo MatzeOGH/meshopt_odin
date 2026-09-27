@@ -41,5 +41,5 @@ jobs:
       pull_request: false
     permissions:
       contents: write
-         pull-requests: write # generate.yml requests this; the caller must grant it
+      pull-requests: write # generate.yml requests this; the caller must grant it
     secrets: inherit
