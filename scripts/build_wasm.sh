@@ -30,7 +30,7 @@ fi
 # -DNDEBUG: compile out asserts, so no assert handler is needed from libc-shim.
 # -mcpu=mvp: no post-MVP proposals, so the object loads in the widest runtime set.
 # -include wasm_libc.h: the float math routines libc-shim lacks (see wasm_shim.cpp).
-CXXFLAGS="-std=gnu++11 -O3 -DNDEBUG -fno-exceptions -fno-rtti -fno-threadsafe-statics"
+CXXFLAGS="-std=gnu++11 -O3 -DNDEBUG -DMESHOPTIMIZER_ALLOC_NOCACHE -fno-exceptions -fno-rtti -fno-threadsafe-statics"
 CXXFLAGS="$CXXFLAGS --target=wasm32 --sysroot=$SYSROOT -mcpu=mvp"
 CXXFLAGS="$CXXFLAGS -include scripts/wasm_libc.h"
 

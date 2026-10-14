@@ -48,4 +48,13 @@ extern "C" float log2f(float x)
 	return float(log2(double(x)));
 }
 
+// meshoptimizer is built with MESHOPTIMIZER_ALLOC_NOCACHE here (no <atomic> in libc-shim),
+// which drops meshopt_setAllocatorCache. The header still declares it, so the generated
+// binding does too; keep the symbol resolvable. The cache is only a speedup, so a no-op is safe.
+extern "C" void meshopt_setAllocatorCache(__SIZE_TYPE__ block_count, __SIZE_TYPE__ block_size)
+{
+	(void)block_count;
+	(void)block_size;
+}
+
 #endif
