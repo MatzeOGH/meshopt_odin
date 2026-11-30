@@ -234,6 +234,10 @@ jobs:
             ./meshopt_test.bin
           fi
 
+      - name: Install lld (provides wasm-ld)
+        if: matrix.wasm
+        run: sudo apt-get update && sudo apt-get install -y lld
+
       - name: Setup Node
         if: matrix.wasm
         uses: actions/setup-node@v4
